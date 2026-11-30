@@ -1,0 +1,389 @@
+# Fixture for the secure-registry community tier on prod. It is committed to
+# step-community-org/int-tests (public, community edition) as
+# .github/workflows/sr-community-prod.yml, next to .github/sr-community/lib.sh,
+# and dispatched by the integration-test harness, which then validates run
+# insights for each job by job name.
+#
+# The Harden-Runner ref must be a literal: secure-registry setup runs in the
+# action's pre step, so it cannot come from an input or a checked-out local
+# action. The rc tag is built with STEPSECURITY_ENV = "agent" (prod API).
+#
+# Every in-job check fails its job, and the harness requires every job to
+# succeed. Tokens and keys are never printed (see lib.sh).
+name: Secure Registry community (prod)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SR_API: https://agent.api.stepsecurity.io/v1
+  SR_COMMUNITY_REGISTRY: https://community.registry.stepsecurity.io/javascript/
+  # The prod shared registry runs with run tokens off, so it answers 401
+  # before any lookup.
+  SR_SHARED_REGISTRY: https://registry.stepsecurity.io/javascript/
+  SR_SHARED_REGISTRY_STATUS: "401"
+  SR_AUDIENCE: stepsecurity-secure-registry
+
+jobs:
+  # OIDC binding, workflow-sourced cooldown, allowed and cooldown-blocked
+  # downloads. Typosquatting stays at the community default (off). This is
+  # also the job every tamper case below targets.
+  sr-oidc:
+    name: sr-oidc
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+          secure-registry: |
+            npm:
+              cooldown:
+                days: 30
+      - name: Verify npm points at the community registry
+        run: test "$(npm config get registry)" = "$SR_COMMUNITY_REGISTRY"
+      - name: Install an allowed package
+        run: npm install --no-save is-number@7.0.0
+      - name: Select a typescript release inside the 30-day cooldown
+        id: fresh
+        run: |
+          # Upstream metadata only. The download below goes through the registry.
+          curl -fsS --max-time 30 https://registry.npmjs.org/typescript -o typescript.json
+          version=$(jq -er '."dist-tags".next' typescript.json)
+          published=$(jq -er --arg v "$version" '.time[$v]' typescript.json)
+          age=$(( $(date +%s) - $(date -d "$published" +%s) ))
+          # A day of margin before the 30-day cutoff.
+          test "$age" -ge 0 && test "$age" -lt 2505600
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "typescript@$version published $published"
+      - name: Verify cooldown blocks the download
+        env:
+          VERSION: ${{ steps.fresh.outputs.version }}
+        run: |
+          if npm install --no-save "${SR_COMMUNITY_REGISTRY}typescript/-/typescript-$VERSION.tgz" > cooldown.log 2>&1; then
+            echo '::error::cooldown package was installed'
+            exit 1
+          fi
+          cat cooldown.log
+          grep -q '403' cooldown.log
+          grep -qi 'cooldown' cooldown.log
+
+  # No id-token permission: Harden-Runner falls back to declared claims plus
+  # the one-time key /monitor issued, read right after /monitor wrote it.
+  sr-hr-key:
+    name: sr-hr-key
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+          secure-registry: true
+      - name: Verify npm points at the community registry
+        run: test "$(npm config get registry)" = "$SR_COMMUNITY_REGISTRY"
+      - name: Install an allowed package
+        run: npm install --no-save is-number@7.0.0
+
+  # The workflow opts in to typosquatting, which is off by default in community.
+  sr-typosquat-opt-in:
+    name: sr-typosquat-opt-in
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+          secure-registry: |
+            npm:
+              typosquatting: true
+      - name: Verify npm points at the community registry
+        run: test "$(npm config get registry)" = "$SR_COMMUNITY_REGISTRY"
+      - name: Install an allowed package
+        run: npm install --no-save is-number@7.0.0
+
+  # Declared claims without a one-time key: the token is minted with binding
+  # none, and its pull (is-odd) must stay out of run insights.
+  sr-declared-no-key:
+    name: sr-declared-no-key
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/sr-community
+          persist-credentials: false
+      - name: Prepare
+        run: echo "SR_CHECK_RUN_ID=${{ job.check_run_id }}" >> "$GITHUB_ENV"
+      - name: Create a session from declared claims
+        run: |
+          source .github/sr-community/lib.sh
+          sr_session "$(sr_body_declared "$(sr_claims)" "$(sr_uuid)" "" true)"
+          sr_expect "$SR_STATUS" 201 "session status"
+          sr_expect "$(sr_has_token)" yes "token minted"
+          sr_expect "$(sr_field .binding)" none "binding"
+          sr_expect "$(sr_field .edition)" community "edition"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-odd")" 200 "metadata pull"
+
+  # Tampering with another job's run insights. It declares sr-oidc's check run
+  # and its real correlation ID, read from sr-oidc's public job log as anyone
+  # could, with a made-up key and a weaker policy. The token is minted with
+  # binding none; the harness checks that is-even and the weaker policy never
+  # reach sr-oidc's run insights.
+  sr-spoofed:
+    name: sr-spoofed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: sr-oidc
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/sr-community
+          persist-credentials: false
+      - name: Prepare
+        run: echo "SR_CHECK_RUN_ID=${{ job.check_run_id }}" >> "$GITHUB_ENV"
+      - name: Read sr-oidc's job ID and correlation ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          victim=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "sr-oidc") | .id')
+          test -n "$victim"
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$victim/logs" > victim.log
+          cid=$(grep -oE 'Job Correlation ID: [0-9a-fA-F-]{36}' victim.log | head -1 | awk '{print $NF}')
+          test -n "$cid"
+          echo "victim job $victim, correlation ID $cid"
+          echo "VICTIM_CHECK_RUN_ID=$victim" >> "$GITHUB_ENV"
+          echo "VICTIM_CORRELATION_ID=$cid" >> "$GITHUB_ENV"
+      - name: Spoof with the victim's correlation ID and a made-up key
+        run: |
+          source .github/sr-community/lib.sh
+          config=$'npm:\n  cooldown:\n    days: 0\n  typosquatting: true'
+          sr_session "$(sr_body_declared "$(sr_claims "$VICTIM_CHECK_RUN_ID")" "$VICTIM_CORRELATION_ID" "$(openssl rand -hex 32)" "$config")"
+          sr_expect "$SR_STATUS" 201 "session status"
+          sr_expect "$(sr_field .binding)" none "binding with a made-up key"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-even")" 200 "metadata pull"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-even/-/is-even-1.0.0.tgz")" 200 "tarball pull"
+      - name: Spoof with the victim's correlation ID and no key
+        run: |
+          source .github/sr-community/lib.sh
+          sr_session "$(sr_body_declared "$(sr_claims "$VICTIM_CHECK_RUN_ID")" "$VICTIM_CORRELATION_ID" "" true)"
+          sr_expect "$SR_STATUS" 201 "session status"
+          sr_expect "$(sr_field .binding)" none "binding without a key"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-even")" 200 "metadata pull"
+
+  # Malformed and forged session requests. None may mint a bound token, and
+  # none may write anything run insights would trust.
+  sr-tamper-input:
+    name: sr-tamper-input
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/sr-community
+          persist-credentials: false
+      - name: Prepare
+        run: echo "SR_CHECK_RUN_ID=${{ job.check_run_id }}" >> "$GITHUB_ENV"
+      - name: Forged binding and edition fields are ignored
+        run: |
+          source .github/sr-community/lib.sh
+          body=$(sr_body_declared "$(sr_claims)" "$(sr_uuid)" "" true | jq '. + {binding: "oidc", edition: "enterprise"}')
+          sr_session "$body"
+          sr_expect "$SR_STATUS" 201 "session status"
+          sr_expect "$(sr_field .binding)" none "binding"
+          sr_expect "$(sr_field .edition)" community "edition"
+      - name: A policy row key cannot be injected through check_run_id
+        run: |
+          source .github/sr-community/lib.sh
+          claims=$(sr_claims "${SR_CHECK_RUN_ID}#_policy#oidc#$(sr_uuid)")
+          sr_session "$(sr_body_declared "$claims" "$(sr_uuid)" "" true)"
+          sr_expect "$SR_STATUS" 400 "session status"
+          sr_expect "$(sr_has_token)" no "token minted"
+      - name: Path-shaped repository and run IDs are refused
+        run: |
+          source .github/sr-community/lib.sh
+          fail=0
+          for patch in \
+            '.repository += "/1"' \
+            '.repository += "#x"' \
+            '.repository_owner = "other-org"' \
+            '.run_id += "/1"' \
+            '.repository_id = "abc"'; do
+            claims=$(sr_claims | jq "$patch")
+            sr_session "$(sr_body_declared "$claims" "$(sr_uuid)" "" true)" > /dev/null
+            sr_expect "$SR_STATUS" 400 "claims patched with $patch" || fail=1
+            sr_expect "$(sr_has_token)" no "token for $patch" || fail=1
+          done
+          exit "$fail"
+      - name: Private and self-hosted claims are not eligible
+        run: |
+          source .github/sr-community/lib.sh
+          fail=0
+          for patch in '.repository_visibility = "private"' '.runner_environment = "self-hosted"'; do
+            claims=$(sr_claims | jq "$patch")
+            sr_session "$(sr_body_declared "$claims" "$(sr_uuid)" "" true)" > /dev/null
+            sr_expect "$SR_STATUS" 403 "claims patched with $patch" || fail=1
+            sr_expect "$(sr_field .code)" not_eligible "code for $patch" || fail=1
+          done
+          exit "$fail"
+      - name: A bad OIDC token does not fall back to declared claims
+        run: |
+          source .github/sr-community/lib.sh
+          sr_oidc sts.amazonaws.com
+          body=$(sr_body_oidc true | jq --argjson claims "$(sr_claims)" '. + {claims: $claims}')
+          sr_session "$body"
+          sr_expect "$SR_STATUS" 401 "session status"
+          sr_expect "$(sr_field .code)" oidc_invalid "code"
+          sr_expect "$(sr_has_token)" no "token minted"
+      - name: An OIDC token cannot be replayed
+        run: |
+          source .github/sr-community/lib.sh
+          sr_oidc
+          sr_session "$(sr_body_oidc true)"
+          sr_expect "$SR_STATUS" 201 "first use"
+          sr_session "$(sr_body_oidc true)"
+          sr_expect "$SR_STATUS" 401 "replay status"
+          sr_expect "$(sr_field .code)" oidc_replayed "replay code"
+      - name: A forged run token is refused
+        run: |
+          source .github/sr-community/lib.sh
+          forged="step_srci_$(openssl rand -hex 24)"
+          echo "::add-mask::$forged"
+          printf 'Authorization: Bearer %s\n' "$forged" > "$SR_HDR"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-number")" 401 "registry"
+          code=$(sr_call GET "$SR_API/secure-registry/sessions/summary")
+          case "$code" in 401|404) echo "ok: summary ($code)" ;; *) echo "::error::summary: got $code, want 401 or 404"; exit 1 ;; esac
+
+  # Every ecosystem off: Harden-Runner leaves npm alone, and the session API
+  # answers 200 without a token.
+  sr-all-off:
+    name: sr-all-off
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+          secure-registry: |
+            ecosystem-defaults:
+              mode: off
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/sr-community
+          persist-credentials: false
+      - name: Verify npm still points at the public registry
+        run: test "$(npm config get registry)" = "https://registry.npmjs.org/"
+      - name: Verify the session API mints no token
+        run: |
+          source .github/sr-community/lib.sh
+          sr_oidc
+          sr_session "$(sr_body_oidc $'ecosystem-defaults:\n  mode: off')"
+          sr_expect "$SR_STATUS" 200 "session status"
+          sr_expect "$(sr_has_token)" no "token minted"
+
+  # Revoke: summary is refused at once, and the registry refuses the token
+  # within the proxy's revocation lag (3 minutes, polled for 4.5).
+  sr-revoke:
+    name: sr-revoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/sr-community
+          persist-credentials: false
+      - name: Create, use, revoke, and wait for the registry to refuse the token
+        run: |
+          source .github/sr-community/lib.sh
+          sr_oidc
+          sr_session "$(sr_body_oidc true)"
+          sr_expect "$SR_STATUS" 201 "session status"
+          sr_expect "$(sr_field .binding)" oidc "binding"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-number")" 200 "pull before revoke"
+          sr_expect "$(sr_call GET "$SR_API/secure-registry/sessions/summary")" 200 "summary before revoke"
+          sr_expect "$(sr_call POST "$SR_API/secure-registry/sessions/revoke")" 204 "revoke"
+          sr_expect "$(sr_call GET "$SR_API/secure-registry/sessions/summary")" 401 "summary after revoke"
+          start=$(date +%s)
+          streak=0
+          # Several proxy tasks may still hold the token in cache, so require
+          # three 401s in a row before passing.
+          while [ $(( $(date +%s) - start )) -lt 270 ]; do
+            if [ "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-number")" = 401 ]; then streak=$((streak + 1)); else streak=0; fi
+            if [ "$streak" -ge 3 ]; then
+              echo "registry refused the revoked token after $(( $(date +%s) - start ))s"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::registry still accepted the revoked token after 270s'
+          exit 1
+
+  # A community token on the shared registry, which does not list "community".
+  sr-wrong-deployment:
+    name: sr-wrong-deployment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@rc
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: .github/sr-community
+          persist-credentials: false
+      - name: Use a community token on both registries
+        run: |
+          source .github/sr-community/lib.sh
+          sr_oidc
+          sr_session "$(sr_body_oidc true)"
+          sr_expect "$SR_STATUS" 201 "session status"
+          sr_expect "$(sr_call GET "${SR_COMMUNITY_REGISTRY}is-number")" 200 "community registry"
+          code=$(sr_call GET "${SR_SHARED_REGISTRY}is-number" shared.json)
+          cat shared.json; echo
+          sr_expect "$code" "$SR_SHARED_REGISTRY_STATUS" "shared registry"
+          if [ "$code" = 403 ]; then grep -q 'does not serve this organization' shared.json; fi
