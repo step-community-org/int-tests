@@ -170,7 +170,9 @@ jobs:
           victim=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
             --jq '.jobs[] | select(.name == "sr-oidc") | .id')
           test -n "$victim"
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$victim/logs" > victim.log
+          # gh api refuses to print logs with terminal escape sequences, so use curl.
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o victim.log \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/jobs/$victim/logs"
           cid=$(grep -oE 'Job Correlation ID: [0-9a-fA-F-]{36}' victim.log | head -1 | awk '{print $NF}')
           test -n "$cid"
           echo "victim job $victim, correlation ID $cid"
