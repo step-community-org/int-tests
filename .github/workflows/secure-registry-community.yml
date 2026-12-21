@@ -25,14 +25,14 @@ jobs:
         id: nightly
         run: |
           # Read only upstream metadata. All package downloads use Secure Registry.
-          curl -fsS --max-time 30 https://registry.npmjs.org/typescript -o typescript.json
-          version=$(jq -er '."dist-tags".next' typescript.json)
-          published=$(jq -er --arg v "$version" '.time[$v]' typescript.json)
+          curl -fsS --max-time 30 https://registry.npmjs.org/@playwright%2Ftest -o playwright.json
+          version=$(jq -er '."dist-tags".next' playwright.json)
+          published=$(jq -er --arg v "$version" '.time[$v]' playwright.json)
           age=$(( $(date +%s) - $(date -d "$published" +%s) ))
+          echo "Testing @playwright/test@$version, published $published, age ${age}s"
           # An hour of margin before the two-day cutoff; stale fixtures fail.
-          test "$age" -ge 0 && test "$age" -lt 169200
+          test "$age" -ge 0 && test "$age" -lt 169200 || { echo "::error::@playwright/test@$version is outside the cooldown window"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Testing typescript@$version, published $published"
       - name: Verify cooldown blocks the download
         id: cooldown
         continue-on-error: true
@@ -40,7 +40,7 @@ jobs:
           VERSION: ${{ steps.nightly.outputs.version }}
         run: |
           # Explicit archive URLs exercise download blocking, not just metadata filtering.
-          if npm install "${REGISTRY}typescript/-/typescript-$VERSION.tgz" > cooldown.log 2>&1; then
+          if npm install "${REGISTRY}@playwright/test/-/test-$VERSION.tgz" > cooldown.log 2>&1; then
             echo '::error::Cooldown package unexpectedly installed'
             exit 1
           fi
